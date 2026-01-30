@@ -1,0 +1,7 @@
+project_id = "sngpuhvdsewxvdlrjzhw"
+
+[functions.toni-guide]
+verify_jwt = false
+
+[functions.flowise-chat]
+verify_jwt = false

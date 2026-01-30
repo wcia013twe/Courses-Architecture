@@ -1,0 +1,23 @@
+/* Tutorial Overlay Animations */
+.tutorial-overlay-enter {
+  animation: fade-in 0.3s ease-out;
+}
+
+.tutorial-tooltip-enter {
+  animation: scale-in 0.3s ease-out;
+}
+
+.tutorial-step-transition {
+  transition: all 0.3s ease-out;
+}
+
+/* Spotlight Glow Effect */
+.tutorial-spotlight-glow {
+  animation: spotlight-pulse 2s ease-in-out infinite;
+  box-shadow: 0 0 30px rgba(217, 183, 109, 0.6);
+}
+
+/* Progress Update Animation */
+.tutorial-progress-update {
+  transition: all 0.2s ease-out;
+}

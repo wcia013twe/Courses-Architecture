@@ -1,0 +1,383 @@
+# ==============================================================================
+# Supabase Database Restore Test Workflow
+# ==============================================================================
+# Purpose: Validate backup integrity by restoring to test database
+# Schedule: Runs weekly on Sundays at 2 AM UTC
+# Test Database: Uses SUPABASE_TEST_DB_URL (separate from production)
+# ==============================================================================
+
+name: Test Restore
+
+on:
+  # Run weekly on Sundays at 2 AM UTC
+  schedule:
+    - cron: '0 2 * * 0'
+
+  # Allow manual triggering from GitHub Actions UI
+  workflow_dispatch:
+
+# Prevent concurrent restore jobs
+concurrency:
+  group: database-restore-test
+  cancel-in-progress: false
+
+jobs:
+  restore-test:
+    name: Restore and Validate Backup
+    runs-on: ubuntu-latest
+
+    # Timeout after 45 minutes
+    timeout-minutes: 45
+
+    steps:
+      # --------------------------------------------------------------------------
+      # Step 1: Checkout repository
+      # --------------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------------------------------
+      # Step 2: Install PostgreSQL client tools
+      # --------------------------------------------------------------------------
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          psql --version
+
+      # --------------------------------------------------------------------------
+      # Step 3: Configure AWS CLI for R2 access
+      # --------------------------------------------------------------------------
+      - name: Configure AWS CLI for R2
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          aws-region: auto
+
+      # --------------------------------------------------------------------------
+      # Step 4: Find the most recent backup in R2
+      # --------------------------------------------------------------------------
+      - name: Find latest backup
+        id: find_backup
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          set -e
+
+          echo "::group::Finding latest backup"
+
+          # List all backups sorted by date (newest first)
+          LATEST_BACKUP=$(aws s3 ls "s3://${R2_BUCKET}/backups/" \
+            --endpoint-url="${R2_ENDPOINT}" \
+            --recursive | \
+            grep '\.sql\.gz$' | \
+            grep -v '\.sha256' | \
+            sort -r | \
+            head -n 1 | \
+            awk '{print $4}')
+
+          if [ -z "$LATEST_BACKUP" ]; then
+            echo "::error::No backups found in R2 bucket"
+            exit 1
+          fi
+
+          # Extract just the filename
+          BACKUP_FILE=$(basename "$LATEST_BACKUP")
+          echo "filename=${BACKUP_FILE}" >> $GITHUB_OUTPUT
+
+          # Extract timestamp from filename (format: supabase-backup-YYYY-MM-DD-HHMMSS.sql.gz)
+          BACKUP_TIMESTAMP=$(echo "$BACKUP_FILE" | sed 's/supabase-backup-\(.*\)\.sql\.gz/\1/')
+          echo "timestamp=${BACKUP_TIMESTAMP}" >> $GITHUB_OUTPUT
+
+          echo "::notice::Latest backup: ${BACKUP_FILE}"
+          echo "::notice::Timestamp: ${BACKUP_TIMESTAMP}"
+
+          # Verify backup is recent (less than 48 hours old)
+          BACKUP_DATE=$(echo "$BACKUP_TIMESTAMP" | cut -d'-' -f1-3)
+          CURRENT_DATE=$(date -u +%Y-%m-%d)
+          DAYS_OLD=$(( ( $(date -d "$CURRENT_DATE" +%s) - $(date -d "$BACKUP_DATE" +%s) ) / 86400 ))
+
+          if [ "$DAYS_OLD" -gt 2 ]; then
+            echo "::warning::Latest backup is ${DAYS_OLD} days old (expected < 2 days)"
+          fi
+
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 5: Download backup from R2
+      # --------------------------------------------------------------------------
+      - name: Download backup from R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          BACKUP_FILE: ${{ steps.find_backup.outputs.filename }}
+        run: |
+          set -e
+
+          echo "::group::Downloading backup"
+
+          # Download backup file
+          aws s3 cp \
+            "s3://${R2_BUCKET}/backups/${BACKUP_FILE}" \
+            backup.sql.gz \
+            --endpoint-url="${R2_ENDPOINT}"
+
+          # Download checksum file if exists
+          aws s3 cp \
+            "s3://${R2_BUCKET}/backups/${BACKUP_FILE}.sha256" \
+            backup.sql.gz.sha256 \
+            --endpoint-url="${R2_ENDPOINT}" 2>/dev/null || true
+
+          # Verify download
+          if [ ! -f backup.sql.gz ]; then
+            echo "::error::Failed to download backup"
+            exit 1
+          fi
+
+          DOWNLOAD_SIZE=$(du -h backup.sql.gz | cut -f1)
+          echo "::notice::Downloaded: ${DOWNLOAD_SIZE}"
+
+          # Verify checksum if available
+          if [ -f backup.sql.gz.sha256 ]; then
+            echo "Verifying checksum..."
+            sha256sum -c backup.sql.gz.sha256
+            echo "::notice::Checksum verified ✓"
+          else
+            echo "::warning::No checksum file found, skipping verification"
+          fi
+
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 6: Decompress backup
+      # --------------------------------------------------------------------------
+      - name: Decompress backup
+        run: |
+          set -e
+
+          echo "::group::Decompressing backup"
+          gunzip backup.sql.gz
+
+          if [ ! -f backup.sql ]; then
+            echo "::error::Failed to decompress backup"
+            exit 1
+          fi
+
+          BACKUP_SIZE=$(du -h backup.sql | cut -f1)
+          echo "::notice::Decompressed size: ${BACKUP_SIZE}"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 7: Prepare test database (drop all tables)
+      # --------------------------------------------------------------------------
+      # CRITICAL: This drops all data in the test database for a clean restore
+      - name: Prepare test database
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_TEST_DB_PASSWORD }}
+          TEST_DB_URL: ${{ secrets.SUPABASE_TEST_DB_URL }}
+        run: |
+          set -e
+
+          echo "::group::Preparing test database"
+          echo "⚠️  Dropping all tables in test database for clean restore"
+
+          # Drop all tables in public schema
+          # This SQL generates DROP commands for all tables, then executes them
+          psql "${TEST_DB_URL}" <<EOF
+            DO \$\$
+            DECLARE
+                r RECORD;
+            BEGIN
+                -- Disable triggers to avoid foreign key issues
+                SET session_replication_role = replica;
+
+                -- Drop all tables
+                FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public')
+                LOOP
+                    EXECUTE 'DROP TABLE IF EXISTS public.' || quote_ident(r.tablename) || ' CASCADE';
+                    RAISE NOTICE 'Dropped table: %', r.tablename;
+                END LOOP;
+
+                -- Drop all functions (RPC functions)
+                FOR r IN (SELECT proname, oidvectortypes(proargtypes) as argtypes
+                          FROM pg_proc INNER JOIN pg_namespace ON pg_proc.pronamespace = pg_namespace.oid
+                          WHERE pg_namespace.nspname = 'public')
+                LOOP
+                    EXECUTE 'DROP FUNCTION IF EXISTS public.' || quote_ident(r.proname) || '(' || r.argtypes || ') CASCADE';
+                    RAISE NOTICE 'Dropped function: %', r.proname;
+                END LOOP;
+
+                -- Re-enable triggers
+                SET session_replication_role = DEFAULT;
+            END \$\$;
+EOF
+
+          echo "::notice::Test database cleaned"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 8: Restore backup to test database
+      # --------------------------------------------------------------------------
+      - name: Restore backup to test database
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_TEST_DB_PASSWORD }}
+          TEST_DB_URL: ${{ secrets.SUPABASE_TEST_DB_URL }}
+        run: |
+          set -e
+
+          echo "::group::Restoring backup"
+
+          # Restore using psql
+          # --single-transaction: Wrap entire restore in a transaction (atomic restore)
+          # -v ON_ERROR_STOP=1: Stop on first error
+          psql "${TEST_DB_URL}" \
+            --single-transaction \
+            -v ON_ERROR_STOP=1 \
+            < backup.sql \
+            2>&1 | tee restore.log
+
+          echo "::notice::Restore completed"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 9: Validate restored database
+      # --------------------------------------------------------------------------
+      - name: Validate restored database
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_TEST_DB_PASSWORD }}
+          TEST_DB_URL: ${{ secrets.SUPABASE_TEST_DB_URL }}
+        run: |
+          set -e
+
+          echo "::group::Validating restored data"
+
+          # Define critical tables to verify (from your schema)
+          CRITICAL_TABLES=(
+            "profiles"
+            "user_lesson_progress"
+            "user_task_progress"
+            "points_ledger"
+            "user_badges"
+            "levels"
+            "admin_users"
+          )
+
+          # Check that all critical tables exist and have data
+          for table in "${CRITICAL_TABLES[@]}"; do
+            echo "Checking table: ${table}"
+
+            # Check if table exists
+            EXISTS=$(psql "${TEST_DB_URL}" -tAc \
+              "SELECT EXISTS (
+                SELECT FROM information_schema.tables
+                WHERE table_schema = 'public'
+                AND table_name = '${table}'
+              );")
+
+            if [ "$EXISTS" != "t" ]; then
+              echo "::error::Table '${table}' does not exist after restore"
+              exit 1
+            fi
+
+            # Check row count
+            COUNT=$(psql "${TEST_DB_URL}" -tAc "SELECT COUNT(*) FROM ${table};")
+            echo "  ✓ Table exists: ${COUNT} rows"
+
+            # Warn if critical tables are empty (except admin_users, which might be empty)
+            if [ "$COUNT" -eq 0 ] && [ "$table" != "admin_users" ]; then
+              echo "::warning::Table '${table}' is empty"
+            fi
+          done
+
+          # Validate RPC functions exist
+          echo ""
+          echo "Checking RPC functions..."
+
+          CRITICAL_FUNCTIONS=(
+            "complete_lesson_with_points"
+            "complete_task_with_points"
+            "check_and_award_level_completion"
+          )
+
+          for func in "${CRITICAL_FUNCTIONS[@]}"; do
+            EXISTS=$(psql "${TEST_DB_URL}" -tAc \
+              "SELECT EXISTS (
+                SELECT FROM pg_proc
+                WHERE proname = '${func}'
+              );")
+
+            if [ "$EXISTS" != "t" ]; then
+              echo "::error::Function '${func}' does not exist after restore"
+              exit 1
+            fi
+
+            echo "  ✓ Function exists: ${func}"
+          done
+
+          # Generate summary
+          echo ""
+          echo "::notice::✅ Database validation passed"
+          echo "::notice::All critical tables and functions restored successfully"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 10: Test database functionality (read-only)
+      # --------------------------------------------------------------------------
+      - name: Test database functionality
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_TEST_DB_PASSWORD }}
+          TEST_DB_URL: ${{ secrets.SUPABASE_TEST_DB_URL }}
+        run: |
+          set -e
+
+          echo "::group::Testing database functionality"
+
+          # Test: Query profiles table
+          PROFILE_COUNT=$(psql "${TEST_DB_URL}" -tAc "SELECT COUNT(*) FROM profiles;")
+          echo "  ✓ Profiles query: ${PROFILE_COUNT} profiles"
+
+          # Test: Query points ledger
+          POINTS_TOTAL=$(psql "${TEST_DB_URL}" -tAc \
+            "SELECT COALESCE(SUM(points_awarded), 0) FROM points_ledger;")
+          echo "  ✓ Points ledger query: ${POINTS_TOTAL} total points awarded"
+
+          # Test: Check RLS policies exist
+          POLICY_COUNT=$(psql "${TEST_DB_URL}" -tAc \
+            "SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public';")
+          echo "  ✓ RLS policies: ${POLICY_COUNT} policies active"
+
+          echo "::notice::Functionality tests passed"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 11: Cleanup local files
+      # --------------------------------------------------------------------------
+      - name: Cleanup temporary files
+        if: always()
+        run: |
+          rm -f backup.sql backup.sql.gz backup.sql.gz.sha256 restore.log
+          echo "::notice::Local cleanup complete"
+
+      # --------------------------------------------------------------------------
+      # Step 12: Report restore test summary
+      # --------------------------------------------------------------------------
+      - name: Restore Test Summary
+        if: success()
+        run: |
+          echo "::notice::✅ Restore test completed successfully"
+          echo "::notice::Backup file: ${{ steps.find_backup.outputs.filename }}"
+          echo "::notice::Backup timestamp: ${{ steps.find_backup.outputs.timestamp }}"
+          echo "::notice::Test database validated and functional"
+
+      # --------------------------------------------------------------------------
+      # Step 13: Report failure (if restore failed)
+      # --------------------------------------------------------------------------
+      - name: Report Failure
+        if: failure()
+        run: |
+          echo "::error::❌ Restore test failed"
+          echo "::error::Backup file: ${{ steps.find_backup.outputs.filename }}"
+          echo "::error::Check logs above for details"
+          echo "::error::This indicates your backups may not be valid!"

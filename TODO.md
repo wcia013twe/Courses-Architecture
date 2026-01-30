@@ -1,0 +1,5 @@
+- Enable user random object storage
+- Implement onboarding page and email and sms connection
+- Finish database backups
+- Interactive lessons
+- Share journal thoughts to lesson thread - Reddit forum style per level 

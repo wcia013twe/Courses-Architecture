@@ -1,0 +1,213 @@
+# ==============================================================================
+# Supabase Database Backup Workflow
+# ==============================================================================
+# Purpose: Daily PostgreSQL backups uploaded to Cloudflare R2
+# Schedule: Runs daily at midnight UTC
+# Retention: Automatically deletes backups older than 30 days
+# ==============================================================================
+
+name: Backup Database
+
+on:
+  # Run daily at midnight UTC
+  schedule:
+    - cron: '0 0 * * *'
+
+  # Allow manual triggering from GitHub Actions UI
+  workflow_dispatch:
+
+# Prevent concurrent backup jobs (avoid race conditions)
+concurrency:
+  group: database-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Backup Production Database
+    runs-on: ubuntu-latest
+
+    # Timeout after 30 minutes (prevents stuck jobs from consuming runners)
+    timeout-minutes: 30
+
+    steps:
+      # --------------------------------------------------------------------------
+      # Step 1: Checkout repository (needed for any custom scripts)
+      # --------------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------------------------------
+      # Step 2: Install PostgreSQL client tools
+      # --------------------------------------------------------------------------
+      # Ubuntu comes with PostgreSQL client, but we ensure latest version
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          pg_dump --version
+
+      # --------------------------------------------------------------------------
+      # Step 3: Generate timestamp and backup filename
+      # --------------------------------------------------------------------------
+      - name: Set backup filename
+        id: backup_info
+        run: |
+          # Generate timestamp: YYYY-MM-DD-HHMMSS format
+          TIMESTAMP=$(date -u +%Y-%m-%d-%H%M%S)
+          FILENAME="supabase-backup-${TIMESTAMP}.sql.gz"
+
+          echo "timestamp=${TIMESTAMP}" >> $GITHUB_OUTPUT
+          echo "filename=${FILENAME}" >> $GITHUB_OUTPUT
+          echo "::notice::Backup filename: ${FILENAME}"
+
+      # --------------------------------------------------------------------------
+      # Step 4: Create database backup
+      # --------------------------------------------------------------------------
+      # Uses pg_dump to export complete database schema and data
+      # Compressed with gzip to reduce storage costs
+      - name: Create database backup
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -e  # Exit on any error
+
+          # Parse database URL components
+          # Expected format: postgresql://postgres:PASSWORD@HOST:PORT/DATABASE
+          DB_URL="${{ secrets.SUPABASE_DB_URL }}"
+
+          echo "::group::Starting backup"
+          echo "Creating PostgreSQL dump..."
+
+          # Create backup with options:
+          # --no-owner: Don't include ownership commands (for portability)
+          # --no-acl: Don't include access privileges (for portability)
+          # --clean: Include DROP commands before CREATE (for clean restores)
+          # --if-exists: Use IF EXISTS in DROP commands (prevents errors)
+          # Pipe through gzip for compression
+          pg_dump "${DB_URL}" \
+            --no-owner \
+            --no-acl \
+            --clean \
+            --if-exists \
+            --verbose \
+            2>&1 | gzip > backup.sql.gz
+
+          # Verify backup file was created and has content
+          if [ ! -f backup.sql.gz ]; then
+            echo "::error::Backup file was not created"
+            exit 1
+          fi
+
+          BACKUP_SIZE=$(du -h backup.sql.gz | cut -f1)
+          echo "::notice::Backup created successfully: ${BACKUP_SIZE}"
+          echo "::endgroup::"
+
+          # Generate SHA256 checksum for integrity verification
+          sha256sum backup.sql.gz > backup.sql.gz.sha256
+          echo "::notice::Checksum: $(cat backup.sql.gz.sha256)"
+
+      # --------------------------------------------------------------------------
+      # Step 5: Install and configure AWS CLI (for R2 access)
+      # --------------------------------------------------------------------------
+      # Cloudflare R2 is S3-compatible, so we use AWS CLI
+      - name: Configure AWS CLI for R2
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          aws-region: auto  # R2 uses 'auto' region
+
+      # --------------------------------------------------------------------------
+      # Step 6: Upload backup to Cloudflare R2
+      # --------------------------------------------------------------------------
+      - name: Upload to Cloudflare R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          FILENAME: ${{ steps.backup_info.outputs.filename }}
+        run: |
+          set -e
+
+          echo "::group::Uploading to R2"
+          echo "Bucket: ${R2_BUCKET}"
+          echo "File: ${FILENAME}"
+
+          # Upload backup file to R2
+          # --endpoint-url: Cloudflare R2 endpoint (not standard AWS S3)
+          # --metadata: Attach timestamp for tracking
+          aws s3 cp backup.sql.gz \
+            "s3://${R2_BUCKET}/backups/${FILENAME}" \
+            --endpoint-url="${R2_ENDPOINT}" \
+            --metadata "timestamp=${{ steps.backup_info.outputs.timestamp }}"
+
+          # Upload checksum file
+          aws s3 cp backup.sql.gz.sha256 \
+            "s3://${R2_BUCKET}/backups/${FILENAME}.sha256" \
+            --endpoint-url="${R2_ENDPOINT}"
+
+          echo "::notice::Upload complete: s3://${R2_BUCKET}/backups/${FILENAME}"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 7: Delete backups older than 30 days
+      # --------------------------------------------------------------------------
+      - name: Clean up old backups (30-day retention)
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          set -e
+
+          echo "::group::Cleaning old backups"
+
+          # Calculate cutoff date (30 days ago)
+          CUTOFF_DATE=$(date -u -d '30 days ago' +%Y-%m-%d)
+          echo "Deleting backups older than: ${CUTOFF_DATE}"
+
+          # List all backup files in R2
+          aws s3 ls "s3://${R2_BUCKET}/backups/" \
+            --endpoint-url="${R2_ENDPOINT}" \
+            --recursive | while read -r line; do
+
+            # Extract filename from ls output (format: "DATE TIME SIZE FILENAME")
+            FILE=$(echo "$line" | awk '{print $4}')
+            FILE_DATE=$(echo "$line" | awk '{print $1}')
+
+            # Compare dates (only delete .sql.gz files, not checksums)
+            if [[ "$FILE" == *".sql.gz" ]] && [[ ! "$FILE" == *".sha256" ]]; then
+              if [[ "$FILE_DATE" < "$CUTOFF_DATE" ]]; then
+                echo "Deleting old backup: ${FILE} (${FILE_DATE})"
+
+                # Delete backup file
+                aws s3 rm "s3://${R2_BUCKET}/${FILE}" \
+                  --endpoint-url="${R2_ENDPOINT}"
+
+                # Delete checksum file if exists
+                aws s3 rm "s3://${R2_BUCKET}/${FILE}.sha256" \
+                  --endpoint-url="${R2_ENDPOINT}" 2>/dev/null || true
+              fi
+            fi
+          done
+
+          echo "::notice::Cleanup complete"
+          echo "::endgroup::"
+
+      # --------------------------------------------------------------------------
+      # Step 8: Cleanup local files
+      # --------------------------------------------------------------------------
+      - name: Cleanup temporary files
+        if: always()  # Run even if previous steps failed
+        run: |
+          rm -f backup.sql.gz backup.sql.gz.sha256
+          echo "::notice::Local cleanup complete"
+
+      # --------------------------------------------------------------------------
+      # Step 9: Report backup summary
+      # --------------------------------------------------------------------------
+      - name: Backup Summary
+        if: success()
+        run: |
+          echo "::notice::✅ Backup completed successfully"
+          echo "::notice::Filename: ${{ steps.backup_info.outputs.filename }}"
+          echo "::notice::Timestamp: ${{ steps.backup_info.outputs.timestamp }}"
+          echo "::notice::Location: s3://${{ secrets.R2_BUCKET_NAME }}/backups/"

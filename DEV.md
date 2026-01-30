@@ -1,0 +1,1 @@
+Require authentication session to access Cloudflare hosted resources
